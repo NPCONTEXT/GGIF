@@ -39,6 +39,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     emit({ ev: 'started', host: 0 });
     man.forEach((s, i) => rec.timers.push(setTimeout(() => sendSeg(i), (s.start + s.dur) * 1000)));
     rec.timers.push(setInterval(() => emit({ ev: 'stats', frames: Math.round(now() * 57.5), dropped: 0, seconds: now() }), 1000));
+    // GIFKIT_REC_FAKE_DIE_SEC=N：录 N 秒后自己崩掉（测录到一半小助手没了，12-13）
+    if (process.env.GIFKIT_REC_FAKE_DIE_SEC) setTimeout(() => process.exit(3), Number(process.env.GIFKIT_REC_FAKE_DIE_SEC) * 1000);
   } else if (c.cmd === 'mark') {
     emit({ ev: 'mark', t: now(), host: 0 });
   } else if (c.cmd === 'stop') {

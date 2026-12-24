@@ -1,0 +1,8 @@
+/* 悬停预览卡（12-13）：窗口就是卡片（系统圆角 + 阴影），底色和面板的卡片一样 */
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--card); }
+body { padding: 8px; font: 12px/1.45 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--t2); user-select: none; -webkit-user-select: none; cursor: default; -webkit-font-smoothing: antialiased; }
+.media img, .media video { display: block; border-radius: 9px; background: #000; }
+.cap { height: 26px; line-height: 26px; padding: 0 4px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cap:empty { display: none; }
+.media .err { width: 220px; padding: 14px 10px; color: var(--t2); text-align: center; }

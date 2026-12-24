@@ -36,7 +36,7 @@ const S = {
   cropDraft: null, cropEditing: false, // 正在拖的框（虚线，还没生效）
   ratioLock: true,
   lastChosen: null, // 最近一次一键导出的选档（预填自定义用）
-  busy: false, estSeq: 0, liveSeq: 0, liveKey: null, presets: [], cfg: null,
+  busy: false, estSeq: 0, liveSeq: 0, liveKey: null, presets: [], cfg: null, openSeq: 0, // openSeq：打开文件的序号，慢的那次 probe 回来不盖掉新的（12-13 审查）
   editJob: null, // 从菜单栏列表点进来编辑的那一条：导出后回写它
   // 打标（10-19 深夜，作者选 A）：切出来的段（marks.cjs），空 = 没切过（整个文件是一段，起止就是 start / end）；sel 选中第几段（-1 没选）
   segs: [], sel: -1, undo: [], markSet: null, markRec: false, markPrefix: '', tlOpen: false, progPrefix: '',
@@ -156,7 +156,8 @@ function bindUi() {
   bindSizeBar();
   bindPreviewDrag();
   $('export').onclick = doExport;
-  $('cancel').onclick = () => { $('progressText').textContent = '正在取消…'; api.cancel(); };
+  // 双击「导出」：第二下落在原地换出来的「取消」上，刚开始的导出马上被取消（12-13 审查）——双击的第二下不算
+  $('cancel').onclick = (e) => { if (e.detail > 1) return; $('progressText').textContent = '正在取消…'; api.cancel(); };
   $('helpBtn').onclick = () => openSettings();
   $('helpClose').onclick = closeSettings;
   $('help').onclick = (e) => { if (e.target === $('help')) closeSettings(); };
@@ -198,6 +199,10 @@ function bindUi() {
         e.preventDefault();
         releaseFocus();
         startCropEdit();
+      } else if (document.activeElement?.tagName === 'BUTTON' && $('help').classList.contains('hidden')) {
+        // 刚点过的按钮还拿着焦点：回车不再按它一次（再开一次文件夹、再重编一次；12-13 审查，方案「空格、回车不去按刚点过的按钮」）
+        e.preventDefault();
+        releaseFocus();
       }
     }
     // 空格：播放 / 暂停（作者）。只要不是在打字，就只管播放：不让它去按刚点过的按钮（比如再点一次「导出」）、勾复选框
@@ -322,6 +327,7 @@ function clearEditor() {
 
 // ---------- 一键 / 自定义 ----------
 function setMode(mode) {
+  if (mode !== 'custom' && S.mode === 'custom') stopLive(); // 12-13 审查：原来切回一键，自定义参数的实时真编照样编完、盖掉一键的预估
   S.mode = mode;
   for (const b of document.querySelectorAll('#modeTabs [data-mode]')) b.classList.toggle('on', b.dataset.mode === mode);
   $('autoPane').classList.toggle('hidden', mode !== 'auto');
@@ -367,7 +373,9 @@ function renderCustom() {
   $('c_height').textContent = aspect ? `× ${Math.max(1, Math.round(c.width * aspect))}${S.crop ? '（裁后）' : ''}` : '';
   $('c_fps').value = c.fps;
   const fpsReal = S.srcFps ? Math.min(c.fps, Math.round(S.srcFps)) : c.fps;
-  const n = Math.round((S.end - S.start) * fpsReal);
+  // 多选拼起来按几段之和；切了刀没选中（每段各导一张）按最长那段（12-13 审查：原来按整条时间轴两头算，红字误报）
+  const dur = isMulti() ? curDur() : S.segs.length && S.sel < 0 ? Math.max(...S.segs.map((x) => x.end - x.start)) : S.end - S.start;
+  const n = Math.round(dur * fpsReal);
   $('c_frames').textContent = S.file ? `约 ${n} 帧${n > 300 ? '（超过 300，剪短或降帧率）' : ''}` : '';
   $('c_frames').classList.toggle('warnText', n > 300);
   $('c_encoder').value = c.encoder;
@@ -514,8 +522,15 @@ function scheduleLive(now) {
   liveTimer = setTimeout(() => runLive(seq), now ? 0 : 800);
 }
 
+/** 实时真编作废：排着的不跑、在跑的叫主进程停掉 */
+function stopLive() {
+  clearTimeout(liveTimer);
+  S.liveSeq++;
+  api.liveCancel?.();
+}
+
 async function runLive(seq) {
-  if (S.busy) return; // 导出开始前排上的那次也不跑了
+  if (S.busy || S.mode !== 'custom') return; // 导出开始前排上的那次也不跑了；切回一键了也不跑
   const args = exportArgs();
   const key = liveKeyOf(args);
   const t0 = Date.now();
@@ -531,7 +546,7 @@ async function runLive(seq) {
   } finally {
     clearInterval(clock);
   }
-  if (seq !== S.liveSeq || r.cancelled) return; // 参数又变了，这次作废
+  if (seq !== S.liveSeq || r.cancelled || S.mode !== 'custom') return; // 参数又变了、切回一键了，这次作废
   const cap = presetLimit();
   const capMB = (cap / 1e6).toFixed(1);
   const sec = r.ms ? `编了 ${(r.ms / 1000).toFixed(1)} 秒` : '';
@@ -562,22 +577,32 @@ async function runLive(seq) {
 // ---------- 载入素材 ----------
 /** 菜单栏列表双击 / 编辑：载入素材，带上次的用途、模式和参数。 */
 async function loadJob(load) {
-  if (S.busy) return;
+  if (S.busy) {
+    renderMarkHint('正在导出，导完再打开别的');
+    return;
+  }
   S.preset = load.preset || S.preset;
   if (SPEEDS.some((x) => x.id === load.mode)) S.speed = load.mode;
   renderPresets();
   renderSpeeds();
-  await openFile(load.file, { keepEdit: true });
+  if (!(await openFile(load.file, { keepEdit: true }))) return; // 没打开成（读不了、超上限）：别把这一行的段、起止套到原来那个文件上（12-13 审查）
   S.editJob = load;
   if (load.marks?.segs?.length) {
     // 从菜单栏打开某一段：条上是同一组的全部段，这一段选好（TODO 2.74）；在这里改的会同步回菜单栏那几行
     S.segs = load.marks.segs.map((x) => ({ start: x.start, end: x.end, gid: x.gid, done: Boolean(x.done), orig: { start: x.start, end: x.end } }));
     // 拼起来的那一行（11.14）：还原成拼的几段加中间没选的，选好那几段；导出时还是这几段就归到这一行
     const pick = (load.marks.pick || []).length >= 2 ? [...load.marks.pick] : [];
-    S.sel = pick.length ? -1 : Math.max(0, S.segs.findIndex((x) => x.gid === load.groupId));
-    Object.assign(S, { undo: [], markSet: load.marks.set, markRec: Boolean(load.marks.rec), markPrefix: load.marks.prefix || '', pick, anchor: -1 });
-    if (pick.length) S.joinLoaded = { gid: load.groupId, key: JSON.stringify(curParts()) };
-    marksChanged({ sync: false, seek: rangeNow().start });
+    const at = S.segs.findIndex((x) => x.gid === load.groupId);
+    if (!pick.length && at < 0) {
+      // 这一行已经被切开、合并掉了，条上没有它：按它自己的起止单独打开，别选成第 1 段、把起止套过去再同步回菜单栏（12-13 审查）
+      Object.assign(S, { segs: [], sel: -1, undo: [], markSet: null, markRec: false, markPrefix: '', pick: [], anchor: -1, joinLoaded: null });
+      marksChanged({ sync: false });
+    } else {
+      S.sel = pick.length ? -1 : at;
+      Object.assign(S, { undo: [], markSet: load.marks.set, markRec: Boolean(load.marks.rec), markPrefix: load.marks.prefix || '', pick, anchor: -1 });
+      if (pick.length) S.joinLoaded = { gid: load.groupId, key: JSON.stringify(curParts()) };
+      marksChanged({ sync: false, seek: rangeNow().start });
+    }
   }
   const e = load.edit;
   if (e?.dur && !isMulti()) setTrim(Math.min(e.start || 0, S.duration), Math.min(S.duration, (e.start || 0) + e.dur));
@@ -609,7 +634,10 @@ async function loadJob(load) {
 }
 
 async function openFile(p, { keepEdit = false } = {}) {
-  if (S.busy) return;
+  if (S.busy) {
+    renderMarkHint('正在导出，导完再打开别的'); // 12-13 审查：原来拖进来、导入、菜单栏双击都悄悄没反应
+    return false;
+  }
   rememberMarks();
   if (!keepEdit) {
     S.editJob = null;
@@ -619,19 +647,21 @@ async function openFile(p, { keepEdit = false } = {}) {
   const ext = (p.match(/\.[^./\\]+$/)?.[0] || '').toLowerCase();
   if (S.cfg.mediaExt && !S.cfg.mediaExt.includes(ext)) {
     alert(`只能压 GIF 和视频（${S.cfg.mediaExt.map((x) => x.slice(1)).join('、')}），这个文件是${ext ? ` ${ext.slice(1)} ` : '没有扩展名的'}文件。`);
-    return;
+    return false;
   }
   $('result').classList.add('hidden');
+  const seq = ++S.openSeq;
   let r;
   try {
     r = await api.probe(p);
   } catch (e) {
-    alert(`打不开这个文件：${e.message}`);
-    return;
+    if (seq === S.openSeq) alert(`打不开这个文件：${String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`);
+    return false;
   }
+  if (seq !== S.openSeq || S.busy) return false; // 这期间又打开了别的、或者开始导出了：这次作废（12-13 审查）
   if (r.limit && !r.limit.ok) {
     alert(r.limit.reason);
-    return;
+    return false;
   }
   if (S.file !== p) S.exported = {}; // 预览拖走用的「刚导出的」只认这个文件（9.6d）
   S.file = p;
@@ -698,6 +728,7 @@ async function openFile(p, { keepEdit = false } = {}) {
   $('export').disabled = false;
   $('clearBtn').disabled = false;
   refreshSize(true);
+  return true;
 }
 
 // ---------- 裁时长（单独一块，一键和自定义都能用） ----------
@@ -1148,7 +1179,7 @@ async function runGifCheck(seq) {
 }
 
 function showEstimateError(e) {
-  setSize({ cls: 'bad', verdict: `预估失败：${e.message}` });
+  setSize({ cls: 'bad', verdict: `预估失败：${String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}` });
 }
 
 function showEstimate(r, tier, dur) {
@@ -1183,6 +1214,9 @@ async function doExport() {
   if (S.segs.length && S.sel < 0 && !isMulti()) return exportSegs();
   // 先锁住再同步（10-20 审查 C1：原来同步录屏段的那一会儿没锁，连点两次「导出」会导两遍，还能换文件）
   S.busy = true;
+  clearTimeout(liveTimer); // 还在跑的实时真编、预估作废：主进程导出时会停掉它们，不和导出抢 CPU（12-13 审查）
+  S.liveSeq++;
+  S.estSeq++;
   if (S.markRec) await syncNow().catch(() => {}); // 录屏的段：先同步，导出归到菜单栏对应那一行
   if (S.mode === 'custom' && S.cropEditing) lockCrop(); // 还在框选就按当前框锁定，免得「导出后才发现没裁 / 裁了」（导出时不顺带实时真编）
   $('export').classList.add('hidden');
@@ -1252,7 +1286,7 @@ function previewDragTarget() {
   if (S.segs.length && S.sel < 0 && !isMulti()) return { why: '导出的是好几段：到菜单栏列表里拖，或者先选中一段' };
   const ex = S.exported?.[S.preset];
   if (!ex) return { why: '先导出，才能拖走' };
-  if (ex.key !== dragKeyOf(currentExportArgs())) return { why: '导出以后改过了：再导出一次才能拖走' };
+  if (ex.key !== dragKeyOf(currentExportArgs())) return { why: '这套起止和参数还没导出过：导出以后才能拖走（导过的在菜单栏列表里）' };
   return { file: ex.file, bytes: ex.bytes };
 }
 let dragHintTimer = null;
@@ -1368,8 +1402,16 @@ function showExported(r, sec) {
   const how = r.gif ? { 凑帧: '（只凑了帧）', 原样保留: '（已经合规，原样复制了一份）', 已合规: '（已经合规，直接用原文件）' }[r.action] || '' : '';
   setSize({
     cls: 'ok', big: bytes ? fmtMB(bytes) : '✓', label: '已导出',
-    verdict: `已导出${bytes ? ` ${fmtMB(bytes)}` : ''}${how}，在菜单栏列表里`,
-    details: [c ? `${c.width} 宽 · 每秒 ${c.fps} 帧 · 用时 ${sec.toFixed(0)} 秒${r.reused ? '（直接用了刚才实时编的结果）' : ''}` : `用时 ${sec.toFixed(0)} 秒`, r.output, r.hint || ''],
+    // 同样的参数刚导过：没再压、也没多存一份（作者 12-13：「2改成不多拷」）
+    verdict: r.reused === 'same' ? `刚导过一样的${bytes ? `（${fmtMB(bytes)}）` : ''}，没再压、也没多存一份，在菜单栏列表里标出来了` : `已导出${bytes ? ` ${fmtMB(bytes)}` : ''}${how}，在菜单栏列表里`,
+    details: [
+      c ? `${c.width} 宽 · 每秒 ${c.fps} 帧${r.reused === 'same' ? '' : ` · 用时 ${sec.toFixed(0)} 秒`}${r.reused === 'same' ? '' : r.reused ? '（直接用了刚才实时编的结果）' : ''}` : r.reused === 'same' ? '' : `用时 ${sec.toFixed(0)} 秒`,
+      // 12-13 审查：这两种原来只有没做成时才说
+      c?.belowFloor ? '画质没到最低线（每档都装不下，用了最后一档最高能给的）；想更清楚可以剪短一点' : '',
+      r.fill && r.fill.ok === false ? `只有 ${r.fill.after || r.fill.before || ''} 帧，凑不到 61 帧：公众号读者会看到 640 宽的重压版；剪长一点能避开` : '',
+      r.gif && /640|凑帧/.test(r.detail || '') ? r.detail : '',
+      r.output, r.hint || '',
+    ].filter(Boolean),
   });
 }
 
@@ -1432,7 +1474,7 @@ function showResult(r, sec) {
     line(`<b>没做成</b> · 用时 ${sec.toFixed(0)} 秒`);
     line(esc(r.reason || ''));
     if (r.manual) details(manualRows(r.manual));
-    for (const t of r.trims || []) {
+    for (const t of isMulti() ? [] : r.trims || []) { // 多选拼起来的：X 秒是拼起来的总长，按跨度剪会把最后一段剪没（12-13 审查），只留原因里的文字建议
       const b = document.createElement('button');
       b.textContent = `${t.width} 宽：剪到 ${t.dur} 秒`;
       b.onclick = () => {
@@ -1760,6 +1802,9 @@ async function exportSegs() {
     return;
   }
   S.busy = true; // 先锁住再同步（10-20 审查 C1）
+  clearTimeout(liveTimer);
+  S.liveSeq++;
+  S.estSeq++;
   if (S.markRec) await syncNow().catch(() => {});
   if (S.mode === 'custom' && S.cropEditing) lockCrop();
   $('export').classList.add('hidden');
@@ -1946,7 +1991,7 @@ async function handoff(paths) {
   try {
     r = await api.handoffBatch({ paths, preset: S.preset });
   } catch (e) {
-    showHandoff(`没交出去：${String(e.message || e)}`, null, 'err');
+    showHandoff(`没交出去：${String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`, null, 'err');
     return;
   }
   if (!r.added) {
@@ -2082,6 +2127,7 @@ function startHkRecord(w) {
   showNote('hkErr', '');
   api.hotkeyCapture?.(true);
 }
+window.addEventListener('blur', () => stopHkRecord()); // 点了键帽又切到别的程序：放回全局快捷键（12-13 审查：原来 ⌃⌥R 一直失效）
 function stopHkRecord() {
   if (!S.hkRecording) return;
   $(`hk_${S.hkRecording}`).classList.remove('recording');

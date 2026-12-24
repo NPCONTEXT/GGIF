@@ -26,7 +26,7 @@ import { QUALITY_FLOOR, tooLongReason } from './presets.js';
 // cap：10-17 量了 6 段代表素材 900×10 档的有损 → SSIM：有损 40 时 0.902–0.923（全过 0.90 线），60 时 0.877–0.907（一半过），100 时 0.840–0.882。
 // 极速不算画质分，用「有损不超过 45」代替画质线；标准先用 70 筛掉明显过不了的，再算 SSIM。
 export const MODES = {
-  fast: { id: 'fast', name: '极速', rounds: 4, near: 0.92, cap: 45, checkFloor: false, lessgif: true, lgRounds: 2 },
+  fast: { id: 'fast', name: '极速', rounds: 4, near: 0.92, cap: 60, checkFloor: false, lessgif: true, lgRounds: 2 }, // cap 45 → 60（12-13 他看了对比说「放到60」：12-07 一段录屏 20 秒 → 5 秒、VMAF 96.7 → 88.1，暗处颗粒多一点）
   standard: { id: 'standard', name: '标准', rounds: 5, near: 0.97, cap: 70, checkFloor: true, lessgif: true, lgRounds: 3 },
 };
 // 快路子结果的有损超过它才算 SSIM（极速）：6 段日常素材有损 20 时 SSIM 0.933–0.945；
@@ -189,7 +189,10 @@ export async function fitQuality(encode, limit, { floor = 0, qPred, rounds = 2, 
   };
   const q0 = qPred ?? floor + 15;
   await tryRound([q0 - 6, q0, q0 + 6]);
-  for (let round = 1; round < rounds; round++) {
+  // 试完规定的几轮还远没用满上限（不到 6 成）、上面又有装不下的点：再插值一轮（12-13：推算偏低时第二轮往上猜、两个都超，
+  // 极速只有两轮就停在低画质，12-07 一段 9.9MB 档只用了 2.82MB、画质值 52、VMAF 85.8；加这一轮后画质值 89、7.6MB。平常的段走不到这一轮）
+  const farBelow = () => best && best.bytes < limit * 0.6 && pts.some((p) => p[1] > limit && p[0] > best.q + 1);
+  for (let round = 1; round < rounds || (round === rounds && farBelow()); round++) {
     if (best && best.bytes >= limit * near) break;
     const fit = pts.filter((p) => p[1] <= limit).sort((a, b) => b[0] - a[0])[0]; // 装得下里 q 最大的
     const over = pts.filter((p) => p[1] > limit && (!fit || p[0] > fit[0])).sort((a, b) => a[0] - b[0])[0]; // 比它大的里 q 最小的
@@ -396,6 +399,8 @@ export async function quickConvert(input, output, opts, { preset, ladder, info, 
           const rec = { ...tier, frames: f.n, encoder: 'lessgif', tries: lf.tries.length };
           if (lf.best) {
             Object.assign(rec, { q: lf.best.q, bytes: lf.best.bytes, pass: true, result: '采用' });
+            // 最后一档没有底线（装得下就收）：画质值低于这一档平时的底线时标出来，主界面说一句（12-13 审查：原来当普通成功显示）
+            if (last && lf.best.q < lgFloor(tier)) Object.assign(rec, { belowFloor: true, result: `采用（画质值 ${lf.best.q}，低于底线 ${lgFloor(tier)}）` });
             tried.push(rec);
             chosen = { ...rec, file: lf.best.file };
             break;

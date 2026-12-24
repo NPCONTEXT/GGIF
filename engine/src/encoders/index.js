@@ -79,11 +79,11 @@ export async function encodeGifskiLossy(frames, q, out) {
 }
 
 /** gifsicle 直接压一个现成的 GIF（批量重压缩的候选之一），可选缩宽。q = 200 - lossy。 */
-export async function gifsicleDirect(inputGif, q, out, { width, srcWidth } = {}) {
+export async function gifsicleDirect(inputGif, q, out, { width, srcWidth, signal } = {}) {
   const args = ['-O3', `--lossy=${200 - q}`, '--gamma=1'];
   if (width && srcWidth && width < srcWidth) {
     args.push('--resize-width', String(width), '--resize-method', 'lanczos3', '--resize-colors', '256');
   }
-  const r = await run(TOOLS.gifsicle, [...args, inputGif, '-o', out]);
+  const r = await run(TOOLS.gifsicle, [...args, inputGif, '-o', out], { signal });
   return result(r, out);
 }

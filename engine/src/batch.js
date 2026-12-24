@@ -49,6 +49,9 @@ function outputFor(file, outDir, preset, keepSuffix = false) {
 export async function recompressGif(input, output, opts = {}) {
   const preset = resolvePreset(opts.preset);
   const progress = opts.onProgress || (() => {});
+  // 取消（12-13 审查：原来整条路都不收 signal，点了取消要等几分钟跑完，还留下一份没人管的结果）
+  const signal = opts.signal;
+  const stopIfCancelled = () => { if (signal?.aborted) throw new Error('已取消'); };
   const buf = await readFile(input);
   const sum = gifSummary(buf);
   if (!sum.ok) throw new Error(`读不了这个 GIF：${sum.error}`);
@@ -65,12 +68,13 @@ export async function recompressGif(input, output, opts = {}) {
   const cands = [];
   try {
     for (const w of widths) {
+      stopIfCancelled();
       progress({ stage: '取帧', width: w, fps });
-      const frames = await extractFrames({ file: input, info, color: null, width: w, fps, dir: work });
+      const frames = await extractFrames({ file: input, info, color: null, width: w, fps, dir: work, signal });
       const limit = preset.limit - (fillOn ? TINY_FRAME_BYTES * Math.max(0, preset.minFrames - frames.n) : 0);
       const [lo, hi] = QUALITY_RANGE.lessgif;
       progress({ stage: '编码 lessgif', width: w });
-      const lg = await searchQuality((q, out) => encodeLessgif(frames, q, out), {
+      const lg = await searchQuality((q, out) => encodeLessgif(frames, q, out, { signal }), {
         lo, hi, limit, tmp: path.join(work, 'lg_试.gif'), file: path.join(work, `lg_${w}.gif`),
       });
       if (lg.best) cands.push({ encoder: 'lessgif（解码后重编）', width: w, frames: frames.n, bytes: lg.best.bytes, file: lg.file });
@@ -78,15 +82,17 @@ export async function recompressGif(input, output, opts = {}) {
         const directLimit = preset.limit - (fillOn ? TINY_FRAME_BYTES * Math.max(0, preset.minFrames - sum.frames) : 0);
         const [glo, ghi] = QUALITY_RANGE.gifsicleDirect;
         progress({ stage: 'gifsicle 直接压', width: w });
-        const gs = await searchQuality((q, out) => gifsicleDirect(input, q, out, { width: w, srcWidth: sum.width }), {
+        stopIfCancelled();
+        const gs = await searchQuality((q, out) => gifsicleDirect(input, q, out, { width: w, srcWidth: sum.width, signal }), {
           lo: glo, hi: ghi, limit: directLimit, tmp: path.join(work, 'gs_试.gif'), file: path.join(work, `gs_${w}.gif`),
         });
         if (gs.best) cands.push({ encoder: 'gifsicle 直接压', width: w, frames: sum.frames, bytes: gs.best.bytes, file: gs.file });
       }
     }
     if (!cands.length) return { ok: false, reason: '每一档都压不进上限；可以剪短或裁小画面' };
+    stopIfCancelled();
     progress({ stage: '算画质分' });
-    for (const c of cands) c.score = await score(c.file, { ref: input, info, fps, vmaf: true });
+    for (const c of cands) c.score = await score(c.file, { ref: input, info, fps, vmaf: true, signal });
     cands.sort((a, b) => b.score.ssim - a.score.ssim);
     const best = cands[0];
     let out = await readFile(best.file);
@@ -97,6 +103,7 @@ export async function recompressGif(input, output, opts = {}) {
       if (f.ok) out = f.buffer;
       fill = { ok: f.ok, before: f.before, after: f.after, added: f.added, reason: f.reason };
     }
+    stopIfCancelled(); // 取消了就不写结果文件
     await mkdir(path.dirname(path.resolve(output)), { recursive: true });
     await writeFile(output, out);
     const check = await checkGif(output, preset);

@@ -11,7 +11,8 @@
 import { BrowserWindow, screen, globalShortcut } from 'electron';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtempSync } from 'node:fs';
+import { mkdir, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -120,11 +121,20 @@ export class Recorder extends EventEmitter {
     h.stderr.on('data', (d) => this.log(String(d).trim()));
     h.on('error', (e) => this.log('录屏小助手启动失败：', e.message));
     h.on('exit', (code) => {
-      if (this.helper === h) {
-        this.helper = null;
-        this.picked = null;
+      // 只管现在这个小助手：启动超时被换掉的旧小助手晚到的退出，不去动新的这次（12-13 审查）
+      if (this.helper !== h) return;
+      this.helper = null;
+      this.picked = null;
+      // 退出 App 时叫它退的：不算「没成」（12-13：9.14「准备好时退出退不干净」就是这里往已经关掉的面板发状态、抛错卡住）
+      if (this.quitting || this.state === 'idle') return;
+      // 录到一半、停录途中小助手没了：照常停录，已经写好的块拼成录像进列表（12-13 审查：原来直接删，这次录的全丢）；不用干等 20 秒
+      if (this.state === 'recording' || this.state === 'stopping') {
+        this.message = `录屏小助手退出了（${code}），录到的部分已经拼好`;
+        if (this.state === 'recording') this.stop();
+        this.onEvent({ ev: 'stopped' });
+        return;
       }
-      if (this.state !== 'idle') this.fail(`录屏小助手退出了（${code}）`);
+      this.fail(`录屏小助手退出了（${code}）`);
     });
     return this.helperReady;
   }
@@ -176,8 +186,10 @@ export class Recorder extends EventEmitter {
         if (this.session) this.session.stats = ev;
         break;
       case 'mark': {
+        // 回答里带着小助手收到打标那一刻的时间，按它切；晚到的也认（12-13 审查：原来 3 秒超时把等待拿掉，迟到的回答派给了下一刀）
         const w = this.markWaiters.shift();
-        if (w) w(ev.t);
+        this.addCut(ev.t);
+        w?.();
         break;
       }
       case 'error':
@@ -215,6 +227,8 @@ export class Recorder extends EventEmitter {
       this.fail(e.message);
       return;
     }
+    // 上次选的屏幕已经不在了（外接屏拔了、合盖）：这次重新选（12-13 审查：原来框画在鼠标那块屏上、小助手还按旧屏录，开录一直失败）
+    if (this.picked?.kind === 'display' && this.picked.displayID != null && !screen.getAllDisplays().some((d) => d.id === this.picked.displayID)) this.picked = null;
     if (this.picked) this.afterPick();
     else this.send({ cmd: 'pick' });
   }
@@ -471,7 +485,7 @@ export class Recorder extends EventEmitter {
     const id = stamp();
     let tmp;
     try {
-      tmp = await mkdtemp(path.join(os.tmpdir(), 'gifkit-rec-'));
+      tmp = mkdtempSync(path.join(os.tmpdir(), 'gifkit-rec-')); // 同步建：原来 await 的空档里连按两下会开两次录（12-13 审查）
     } catch (e) {
       this.fail(`建临时文件夹失败：${e.message}`);
       return;
@@ -479,6 +493,7 @@ export class Recorder extends EventEmitter {
     const root = typeof this.clipsRoot === 'function' ? this.clipsRoot() : this.clipsRoot; // 设置里能换（10-22 试用反馈 9.6b），每次开录时取
     const fps = normRecFps(this.getSettings().fps);
     this.session = { id, tmp, dir: path.join(root, id), segs: [], init: false, bytes: 0, cuts: [], stopped: false, startedAt: null, stats: null, fps };
+    this.markWaiters = []; // 上一次没等到回答的打标不带进这一次
     this.state = 'starting';
     this.capture = null;
     this.frameDrag = null;
@@ -494,7 +509,10 @@ export class Recorder extends EventEmitter {
     try {
       await this.waitEvent((e) => e.ev === 'started', 15000);
     } catch (e) {
-      if (this.state === 'starting') this.fail(`录屏没开始（${e.message}）`);
+      if (this.state === 'starting') {
+        this.picked = null; // 录的窗口关了、屏幕不在了：下次重新弹选择窗口，不然每次都失败（12-13 审查）
+        this.fail(`录屏没开始（${e.message}）`);
+      }
     }
   }
 
@@ -516,17 +534,16 @@ export class Recorder extends EventEmitter {
   }
 
   /** ⌥空格：在这里切一刀（时刻和画面用同一个时钟，小助手报的为准）。离开头或上一刀不到 0.5 秒的不算（手抖连按；和停录后分段同一个数）。 */
-  async mark() {
-    if (this.state !== 'recording' || !this.getSettings().marking) return;
-    const t = await new Promise((resolve) => {
+  mark() {
+    if (this.state !== 'recording' || !this.getSettings().marking) return Promise.resolve();
+    return new Promise((resolve) => {
       this.markWaiters.push(resolve);
       this.send({ cmd: 'mark' });
-      setTimeout(() => {
-        // 3 秒没回音就算了；把这个等待从队列里拿掉，免得下一次打标拿到这一次迟到的回答
-        this.markWaiters = this.markWaiters.filter((w) => w !== resolve);
-        resolve(null);
-      }, 3000);
+      setTimeout(resolve, 3000); // 等不到回答也不卡住调用的地方；回答晚到了照样按它的时刻切（等待留在队里，不派给下一刀）
     });
+  }
+
+  addCut(t) {
     const s = this.session;
     if (t == null || !s || s.stopped || this.state !== 'recording') return;
     const last = s.cuts.length ? s.cuts.at(-1) : 0;
@@ -554,34 +571,56 @@ export class Recorder extends EventEmitter {
     this.emitState();
     this.send({ cmd: 'stop' });
     let st = null;
+    let stuck = false;
     try {
       st = await this.waitEvent((e) => e.ev === 'stopped', 20000);
     } catch {
       this.log('等停录超时，按已经写好的块切');
+      stuck = true;
     }
-    if (s) {
-      s.stopped = true;
-      const total = coveredUntil(s.segs);
-      let file = null;
-      let ranges = [];
-      if (s.init && s.segs.length) {
-        try {
-          await mkdir(s.dir, { recursive: true });
-          file = path.join(s.dir, '录屏.mp4');
-          await assembleClip({ dir: s.tmp, segs: [...s.segs].sort((a, b) => a.start - b.start), out: file, run: this.run, ffmpeg: this.ffmpeg, fps: s.fps });
-          ranges = splitRanges(total, s.cuts).map((r, i) => ({ n: i + 1, start: Math.round(r.from * 100) / 100, end: Math.round(r.to * 100) / 100 }))
-            .map((r) => ({ ...r, label: rangeLabel(s.id, r.n, r.start, r.end) }));
-        } catch (e) {
-          this.log('拼整段录像失败：', e.message);
-          this.message = `拼录像失败：${e.message}`;
-          file = null;
-        }
+    if (s && !s.finishing) await this.finishSession(s, st);
+    // 收尾只动自己这次：停录途中小助手退出时 fail 已经复位过，这期间又开了新的一次就别去复位它（12-13 审查）
+    if (this.session === s) {
+      this.session = null;
+      this.reset();
+    }
+    // 等停录超时的小助手可能还在录：换掉（下次录屏重新起一个、重新选），免得它一直开着、下一次开录发给一个没停下的（12-13 审查）
+    if (stuck && this.helper && this.state === 'idle') {
+      const h = this.helper;
+      this.helper = null;
+      this.picked = null;
+      h.kill('SIGKILL');
+    }
+  }
+
+  /**
+   * 把这次录到的分块拼成整段「录屏.mp4」、按切点分段，发 session-done（进菜单栏列表由主进程管）。
+   * 拼失败时原始分块不删、拼了一半的录像删掉，提示里写分块在哪（12-13 审查：原来拼失败也删分块，那是这次录像唯一的一份）。
+   */
+  async finishSession(s, st = null) {
+    s.finishing = true;
+    s.stopped = true;
+    const total = coveredUntil(s.segs);
+    let file = null;
+    let ranges = [];
+    let keep = false;
+    if (s.init && s.segs.length) {
+      const out = path.join(s.dir, '录屏.mp4');
+      try {
+        await mkdir(s.dir, { recursive: true });
+        await assembleClip({ dir: s.tmp, segs: [...s.segs].sort((a, b) => a.start - b.start), out, run: this.run, ffmpeg: this.ffmpeg, fps: s.fps });
+        file = out;
+        ranges = splitRanges(total, s.cuts).map((r, i) => ({ n: i + 1, start: Math.round(r.from * 100) / 100, end: Math.round(r.to * 100) / 100 }))
+          .map((r) => ({ ...r, label: rangeLabel(s.id, r.n, r.start, r.end) }));
+      } catch (e) {
+        this.log('拼整段录像失败：', e.message);
+        await rm(out, { force: true }).catch(() => {});
+        keep = true;
+        this.message = `拼录像失败：${e.message}。录到的原始分块没删，在 ${s.tmp}`;
       }
-      await rm(s.tmp, { recursive: true, force: true }).catch(() => {});
-      this.emit('session-done', { id: s.id, dir: s.dir, file, ranges, seconds: total, cuts: s.cuts.length, frames: st?.frames ?? null, dropped: st?.dropped ?? null, fps: s.fps, message: this.message });
     }
-    this.session = null;
-    this.reset();
+    if (!keep) await rm(s.tmp, { recursive: true, force: true }).catch(() => {});
+    this.emit('session-done', { id: s.id, dir: s.dir, file, ranges, seconds: total, cuts: s.cuts.length, frames: st?.frames ?? null, dropped: st?.dropped ?? null, fps: s.fps, message: this.message });
   }
 
   /**
@@ -616,9 +655,17 @@ export class Recorder extends EventEmitter {
   fail(msg) {
     this.log('录屏：', msg);
     const s = this.session;
+    const was = this.state;
     this.session = null;
     if (s) this.send({ cmd: 'stop' }); // 万一小助手那边已经开录了，叫它停下
-    if (s?.tmp) this.cleaning = rm(s.tmp, { recursive: true, force: true }).catch(() => {}); // 退出前要等它删完（finishForQuit）
+    if (s?.tmp) {
+      // 退出前要等它做完（finishForQuit）。录到一半小助手没了：先把已经写好的块拼起来、进列表（12-13 审查：原来直接删，这次录的全丢）；
+      // 停录途中没了的：stop() 还在等，拼和删都交给它
+      if (was === 'recording' && s.init && s.segs.length && !s.finishing) {
+        this.message = `${msg}；录到的部分已经拼好`;
+        this.cleaning = this.finishSession(s).catch(() => {});
+      } else if (!s.finishing && was !== 'stopping') this.cleaning = rm(s.tmp, { recursive: true, force: true }).catch(() => {});
+    }
     this.reset();
     this.emit('failed', msg);
   }
@@ -730,6 +777,7 @@ export class Recorder extends EventEmitter {
   }
 
   quit() {
+    this.quitting = true;
     if (this.helper) {
       this.send({ cmd: 'quit' });
       const h = this.helper;

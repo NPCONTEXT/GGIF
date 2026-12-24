@@ -8,7 +8,7 @@ import { mkdtemp, rm, writeFile, stat, readFile, rename, mkdir, copyFile } from 
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Library, MEDIA_EXT, friendlyError } from './library.js';
+import { Library, MEDIA_EXT, friendlyError, volumeGone } from './library.js';
 import { Recorder } from './recorder.js';
 import { staleTempDirs } from './tempclean.js';
 import { rangeLabel, recPrefix, segLabel, joinLabel, normRecFps, fitSecFor, HIFI_FPS } from './rec-clips.js';
@@ -59,6 +59,7 @@ const { checkInputLimits, allowOwnRecordings } = await engine('limits.js');
 
 let win; // 完整界面
 let pop; // 菜单栏小面板
+let appQuitting = false; // 真在退出（before-quit 以后）：这时面板才让关
 let tray;
 let trayPreset = DEFAULT_PRESET; // 拖到菜单栏图标上用哪个用途
 let trayDual = false; // 「两种都要」：同时出 9.9 和 4.8 两版（默认关，赶稿时开；作者方案）
@@ -314,6 +315,8 @@ function rangeOutput(g, presetId) {
 }
 
 /** 压一个版本：GIF 按批量规则（合规的不动、帧数不够的凑帧、超标的压），视频转换；结果放原文件旁边或设置里指定的文件夹。录屏的一段按它的起止压。 */
+/** 引擎因为长度、体积没压成的说法（presets.js tooLongReason、convert.js、fast.js、batch.js 的原话） */
+const TOO_LONG_RE = /太长了|装不下|压不进|没过最低线/;
 async function runTrayVersion(g, v, { signal, onProgress }) {
   oplog?.log('压缩', '开始', { 素材: g.id, 段: g.range?.n, 档位: v.preset, 速度: v.mode, 凑帧: prefs.fill, 放进: activeOutDir() ? '指定文件夹' : '原文件旁边' });
   if (g.range) {
@@ -321,7 +324,7 @@ async function runTrayVersion(g, v, { signal, onProgress }) {
     const r = await convertFile(g.source, rangeOutput(g, v.preset), { preset: v.preset, mode: v.mode, start, dur, ranges, fill: prefs.fill, signal, onProgress, overwrite: true, ignoreByteLimit: true, ignoreDurationLimit: true });
     if (signal.aborted) throw new Error('已取消');
     if (!r.ok || !r.output) {
-      if (dur > 30 || /装不下/.test(r.reason || '')) {
+      if (TOO_LONG_RE.test(r.reason || '')) {
         throw Object.assign(new Error(`这一段 ${dur.toFixed(1)} 秒，压不进 ${(resolvePreset(v.preset).limit / 1e6).toFixed(1)}MB；双击这一行，把起止拖短一点再压`), { tooLong: true });
       }
       throw new Error(r.reason || (r.check?.problems || []).join('；') || '没做成');
@@ -335,7 +338,8 @@ async function runTrayVersion(g, v, { signal, onProgress }) {
   if (!it.ok || !it.output) {
     // 太长（每秒 10 帧超过 300 帧，或者每一档都装不下）：不算失败，是该剪短了（作者：裁剪是压缩的第三条退路）
     const dur = (await probe(g.source).catch(() => ({}))).duration || 0;
-    if (dur > 30 || /装不下/.test(it.detail || '')) {
+    // 只有引擎说是长度、体积的原因才当「太长」（12-13 审查：原来超过 30 秒的不管什么原因都报「太长」，磁盘满这类真原因看不到）
+    if (TOO_LONG_RE.test(it.detail || '')) {
       throw Object.assign(new Error(`太长了（${dur.toFixed(1)} 秒），压不进 ${(resolvePreset(v.preset).limit / 1e6).toFixed(1)}MB；双击这一行，剪到 ${dur > 30 ? '30 秒以内' : '短一点'}再压`), { tooLong: true });
     }
     throw new Error(it.detail || '没做成');
@@ -435,7 +439,12 @@ async function enqueueFiles(input, { preset = null, from = 'tray' } = {}) {
     const src = orig ? orig.source : f;
     const order = preset ? [resolvePreset(preset).id] : trayDual ? PRESET_IDS : [trayPreset];
     const got = [];
-    for (const [k, p] of order.entries()) got.push(lib.request(src, p, { sourceStat: orig ? orig.stat : st, skipIfSatisfied: k > 0 }));
+    // 原素材变没变只判一次（12-13 审查：原来第一档判出变了就把新的大小、时间写进这一行，第二档再判成「没变」，复用了旧内容压的 4.8）；
+    // 变了：两档都从新内容重压，不复用、不跳过
+    const sst = orig ? orig.stat : st;
+    const g0 = lib.groups.find((x) => x.source === src && !x.range);
+    const changed = Boolean(g0 && g0.sourceSize !== undefined && (g0.sourceSize !== sst.size || Math.abs(g0.sourceMtime - sst.mtimeMs) > 1));
+    for (const [k, p] of order.entries()) got.push(lib.request(src, p, { sourceStat: sst, reuse: !changed, skipIfSatisfied: k > 0 && !changed }));
     const first = got[0];
     if (first?.group) {
       makeThumb(first.group);
@@ -448,7 +457,7 @@ async function enqueueFiles(input, { preset = null, from = 'tray' } = {}) {
   }
   if (rejected.length) reportRejected(rejected);
   if (entries.length > 1 || folders || from === 'main') trackBatch(entries, { from });
-  return { added: n, firstNew, rejected, folders, files: entries.map((e) => e.file), entries };
+  return { added: n, reused: entries.filter((e) => e.reused).length, firstNew, rejected, folders, files: entries.map((e) => e.file), entries };
 }
 
 // ---------- 一批的汇总 ----------
@@ -545,11 +554,20 @@ function createPopover() {
   pop.on('blur', () => {
     if (!dragging && !process.env.GIFKIT_TRAY_SHOT && !(WIN && prefs.panelPinned)) pop.hide(); // Windows：「固定」开着时不收（W11a）
   });
+  // 面板只收起、不关：⌘W（Electron 默认菜单里的「关闭窗口」）会把它关掉销毁，之后每次用到它都弹「Object has been destroyed」报错框、
+  // 面板再也打不开（12-13 审查）；真退出时才放它关
+  pop.on('close', (e) => {
+    if (appQuitting) return;
+    e.preventDefault();
+    pop.hide();
+  });
   pop.on('hide', () => {
+    hidePeek(); // 悬停预览卡跟着收（12-13）
     if (!parking) exitBubble(); // 双击时把 App 从前台退下去也会收一下小条：那一下不清空，马上再弹回来
     showDropBlock(); // Windows：面板收了，屏幕边的投放块回来
   });
   pop.on('show', () => hideDropBlock()); // Windows：面板开着时投放块先让开（面板本身就能拖进来），免得挡住面板右边
+  for (const n of ['move', 'resize']) pop.on(n, () => hidePeek()); // 小条按内容改高度、换位置：卡片对不上那一行了，先收（12-13）
 }
 let popReady = null;
 
@@ -713,7 +731,9 @@ async function editGroup(id) {
   const failed = g.versions.filter((v) => v.state === 'failed').sort((a, b) => b.createdAt - a.createdAt)[0];
   // 录屏的一段：打开整段录像、选好这一段，两头把手能拖到整段任何位置（作者「切片后还支持移动打标位置」）
   const r = rangeOf(g);
-  const edit = r ? { ...(g.edit || {}), start: r.start, dur: r.dur, ...(r.ranges ? { ranges: r.ranges } : {}), mode: g.edit?.mode || 'auto' } : g.edit || null;
+  // 原素材找不到、改用压缩结果编辑：起止、裁框是按原素材算的，套到结果上会剪错（12-13 审查：段打开成最后 0.3 秒、导出再把这一行的起止改坏），只带模式和自定义参数
+  const edit = sourceMissing ? (g.edit ? { mode: g.edit.mode || 'auto', ...(g.edit.custom ? { custom: g.edit.custom } : {}) } : null)
+    : r ? { ...(g.edit || {}), start: r.start, dur: r.dur, ...(r.ranges ? { ranges: r.ranges } : {}), mode: g.edit?.mode || 'auto' } : g.edit || null;
   // 主界面打标（10-19 深夜，TODO 2.74）：条上显示同一组的全部段（录屏就是这次录屏的全部段），这一段选好；原素材找不到时不带
   const marks = g.range && !sourceMissing ? (g.range.join ? joinMarksOf(g) : marksOf(g)) : null;
   showMain({ groupId: g.id, file, sourceMissing, name: g.name, preset: last?.preset || failed?.preset || trayPreset, mode: last?.mode || 'fast', edit, suggestDur: tooLong && !r ? 30 : null, range: g.range ? { n: g.range.n } : null, marks });
@@ -770,7 +790,7 @@ ipcMain.handle('marks-sync', async (_e, { file, set, prefix, segs }) => {
     const g = s.gid ? lib.findGroup(s.gid) : null;
     if (g?.range && g.source === file) {
       keep.add(g.id);
-      const used = g.versions.length > 0;
+      const used = g.versions.some((v) => v.state !== 'failed'); // 只失败过的不算压过：起止跟着改（12-13 审查）
       const moved = !used && (g.range.start !== r2(s.start) || g.range.end !== r2(s.end));
       g.range = used ? { ...g.range, n } : { ...g.range, n, start: r2(s.start), end: r2(s.end) };
       if (!used) {
@@ -791,8 +811,8 @@ ipcMain.handle('marks-sync', async (_e, { file, set, prefix, segs }) => {
   });
   for (const x of sibs) {
     if (keep.has(x.id)) continue;
-    if (x.versions.length) x.range = { ...x.range, off: true };
-    else lib.removeGroup(x.id);
+    if (x.versions.some((v) => v.state !== 'failed')) x.range = { ...x.range, off: true };
+    else lib.removeGroup(x.id); // 只有红块的旧段直接去掉（12-13 审查）
   }
   lib.changed();
   pushList();
@@ -818,8 +838,12 @@ async function recordExport({ groupId, output, source, preset, mode, edit, actio
   const src = g0 ? g0.source : source;
   const d = await describe(output);
   const { group, version } = lib.addDone(src, { preset: resolvePreset(preset).id, mode, action, isSource: path.resolve(output) === path.resolve(src), ...d }, groupId);
-  if (edit) group.edit = edit;
-  if (group.range?.join && edit?.ranges?.length >= 2) {
+  // 这次导出的输入就是这一行的原素材，才改这一行的起止、记下这次的编辑（12-13 审查：原素材找不到改用结果编辑时，按结果算的起止会把段改坏）
+  const fromSrc = path.resolve(source) === path.resolve(src);
+  if (edit && fromSrc) group.edit = edit;
+  if (!fromSrc) {
+    // 用压缩结果导的：起止不动
+  } else if (group.range?.join && edit?.ranges?.length >= 2) {
     // 拼起来的那一行又导了一次：几段、名字跟着这次的
     const join = edit.ranges.map((p) => ({ start: p.start, end: Math.round((p.start + p.dur) * 100) / 100 }));
     group.range = { ...group.range, n: range?.n || group.range.n, start: join[0].start, end: Math.max(...join.map((p) => p.end)), join };
@@ -836,7 +860,9 @@ async function recordExport({ groupId, output, source, preset, mode, edit, actio
     } catch {}
   }
   makeThumb(group);
-  if (!process.env.GIFKIT_SHOT) highlight(version.id);
+  // 录屏中导出完：不弹面板抢焦点（会被录进去，12-13 审查），只更新列表；停录后面板自己会亮出来
+  if (recorder && recorder.state !== 'idle') pushList();
+  else if (!process.env.GIFKIT_SHOT) highlight(version.id);
   if (groupId && debugAfterEdit) debugAfterEdit();
   lastRecordedGroup = group.id;
   return output;
@@ -857,7 +883,13 @@ function isOurs(file) {
 const isOurResult = (v) => v.state === 'done' && Boolean(v.file) && !v.isSource && (isOurs(v.file) || Boolean(v.ino));
 
 async function trashVersion(v) {
-  if (isOurResult(v) && existsSync(v.file)) await trashFile(v.file);
+  try {
+    if (isOurResult(v) && existsSync(v.file)) await trashFile(v.file);
+  } catch (e) {
+    // 12-13 审查：原来没人接这个错（菜单里点的），什么提示都没有
+    pop?.webContents.send('tray-toast', { text: `没能移到废纸篓：${friendlyError(e.message)}；这个版本先留着`, err: true });
+    return;
+  }
   lib.dropVersion(v.id);
 }
 
@@ -886,18 +918,24 @@ function trashableOf(ids) {
 async function trashGroups(ids) {
   const files = trashableOf(ids);
   let moved = 0;
+  const stuck = new Set();
   for (const f of files) {
     try {
       await trashFile(f);
       moved++;
     } catch (e) {
       console.error('移到废纸篓失败：', f, e.message);
+      stuck.add(f);
     }
   }
-  lib.removeGroups(ids); // 这几行的文件进废纸篓了，不进「撤销」
+  // 有文件没挪成的行留着（12-13 审查：原来照样删行、不能撤销，提示还说「没有工具压出来的文件」）
+  const keepRows = ids.filter((id) => lib.findGroup(id)?.versions.some((v) => stuck.has(v.file)));
+  const gone = ids.filter((id) => !keepRows.includes(id));
+  lib.removeGroups(gone); // 这几行的文件进废纸篓了，不进「撤销」
   pushList();
-  const rows = ids.length;
-  let text = moved ? `已把 ${moved} 个压缩结果移到废纸篓${rows > 1 ? `，${rows} 行从列表去掉` : ''}（原素材没动）` : `${rows > 1 ? '这几行' : '这一行'}没有工具压出来的文件，只从列表去掉了（原素材没动）`;
+  const rows = gone.length;
+  let text = moved ? `已把 ${moved} 个压缩结果移到废纸篓${rows > 1 ? `，${rows} 行从列表去掉` : ''}（原素材没动）` : rows ? `${rows > 1 ? '这几行' : '这一行'}没有工具压出来的文件，只从列表去掉了（原素材没动）` : '';
+  if (stuck.size) text = `${text ? `${text}；` : ''}有 ${stuck.size} 个没能移到废纸篓，${keepRows.length} 行先留着`;
   // 刚才「从列表移除 / 清空」的还能撤销：别把它一起作废（10-20 审查 A2），提示里接着给「撤销」，剩多久给多久
   const left = undoStash ? undoStash.until - Date.now() : 0;
   if (left > 500) text += `；刚才移除的 ${undoStash.groups.length} 行还能撤销`;
@@ -908,7 +946,7 @@ async function trashGroups(ids) {
 /** 录屏的整段录像（工具自己录的，在「下载/GGIF录屏」或改名前的「下载/GIF工具录屏」里）移到废纸篓：还没压的段（只有录像）一起去掉；压过的段留着结果。 */
 async function trashRecording(g) {
   const src = g.source;
-  if (!src || !existsSync(src) || !isOwnRecordingFile(src)) return;
+  if (!src || !existsSync(src) || !isRecorderFile(src)) return;
   // 这次录屏还在排队、正在压的段先停掉（10-20 审查 A4：原来不停，录像进了废纸篓以后它们一个个失败）
   const segs = lib.groups.filter((y) => y.source === src && y.range);
   for (const y of segs) for (const v of [...y.versions]) if (ACTIVE_STATES.has(v.state)) lib.cancel(v.id);
@@ -917,6 +955,8 @@ async function trashRecording(g) {
   pushList();
   pop?.webContents.send('tray-toast', { text: '整段录像移到废纸篓了；还没压的段一起去掉，压好的 GIF 留着' });
 }
+/** 工具自己录的录像（「开录时刻/录屏.mp4」）：只有它能从菜单栏移到废纸篓（12-13 审查：「录像放在」设成常用文件夹后，那里自己的视频也会被当成录像删掉） */
+const isRecorderFile = (f) => /(^|\/)\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}\/录屏\.mp4$/.test(f);
 const isOwnRecordingFile = (f) => {
   // 换过「录像放在」：以前那个文件夹里录的也认（录像都叫「开录时刻/录屏.mp4」，10-22 试用反馈 9.6b）
   if (/(^|\/)\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}\/录屏\.mp4$/.test(f)) return true;
@@ -1017,6 +1057,11 @@ let pushTimer = null;
 function pushList() {
   clearTimeout(pushTimer);
   pushTimer = null;
+  // 已经不在列表、也不在撤销暂存里的行，缩略图放掉（12-13 审查：原来只增不减，常驻久了越攒越多）
+  if (thumbs.size > lib.groups.length + 20) {
+    const live = new Set([...lib.groups.map((g) => g.id), ...(undoStash?.groups || []).map((g) => g.id)]);
+    for (const id of [...thumbs.keys()]) if (!live.has(id)) { thumbs.delete(id); dragIcons.delete(id); }
+  }
   pop?.webContents.send('tray-groups', listForUi());
 }
 lib.on('idle', () => checkBatches());
@@ -1090,8 +1135,15 @@ ipcMain.handle('tray-set-dual', (_e, on) => {
 
 // 菜单栏选的档位和「两种都要」存下来，重启后保持（双击 GIF 也按它压）
 const settingsFile = () => path.join(path.dirname(lib.file), 'settings.json');
+// 设置存盘排队、先写临时文件再改名（12-13 审查：原来两次几乎同时存会写坏，写到一半退出留半截文件，下次启动悄悄全部回到默认）
+let settingsSaving = Promise.resolve();
 function saveSettings() {
-  writeFile(settingsFile(), JSON.stringify({ preset: trayPreset, dual: trayDual, recAuto, recMark, recFps, timelineOpen, ...prefs })).catch(() => {});
+  const json = JSON.stringify({ preset: trayPreset, dual: trayDual, recAuto, recMark, recFps, timelineOpen, ...prefs });
+  settingsSaving = settingsSaving.then(async () => {
+    const f = settingsFile();
+    await writeFile(`${f}.tmp`, json);
+    await rename(`${f}.tmp`, f);
+  }).catch(() => {});
 }
 async function loadSettings() {
   try {
@@ -1604,7 +1656,7 @@ ipcMain.handle('tray-drop', async (_e, files) => {
   const r = await enqueueFiles(files);
   pop.focus(); // 松手后让面板拿到焦点，之后点别处它才会自己收起
   if (r.firstNew) setTimeout(() => pop.webContents.send('tray-highlight', r.firstNew), 300);
-  return { added: r.added, rejected: r.rejected.length, folders: r.folders };
+  return { added: r.added, reused: r.reused, rejected: r.rejected.length, folders: r.folders };
 });
 
 /**
@@ -1686,6 +1738,8 @@ ipcMain.handle('tray-paste', async () => {
     if (!q.added) return { ok: false, reason: q.rejected.map((x) => `${x.name}：${x.reason}`).join('\n') || '没有可以压的 GIF 或视频。' };
     droppedInPanel = true;
     if (q.firstNew) setTimeout(() => pop.webContents.send('tray-highlight', q.firstNew), 300);
+    // 都是之前压过、原文件没变的：直接用（12-13 审查：原来也说「开始压缩」，其实什么都没压）
+    if (q.reused && q.reused === q.added) return { ok: true, message: q.added > 1 ? `这 ${q.added} 个之前压过、原文件没变，直接用，在列表里` : '这个之前压过、原文件没变，直接用，在列表里' };
     return { ok: true, message: `已从剪贴板加入 ${q.added} 个文件，开始压缩` };
   }
   if (r.gif) {
@@ -1718,6 +1772,7 @@ ipcMain.on('tray-drag', (e, all) => {
     pop.webContents.send('tray-toast', { text: files.length ? `有 ${all.length - files.length} 个文件已经不在了，这次只拖了 ${files.length} 个` : '这个文件已经不在了（删掉了，或者挪到了别处），列表刷新了，再拖一次试试', err: true });
     if (!files.length) return;
   }
+  hidePeek(); // 系统拖拽期间页面收不到鼠标移动，悬停预览卡会一直挂着（12-13）
   dragging = true;
   outDragAt = Date.now();
   const g = lib.groups.find((x) => x.versions.some((v) => v.file === files[0]));
@@ -1744,8 +1799,19 @@ ipcMain.on('main-drag', (e, { file, icon } = {}) => {
   e.sender.startDrag({ file, icon: img });
   oplog?.log('主界面', '拖走预览');
 });
+/** 快速查看：Mac 用系统快速查看（previewFile）；Windows 没有（previewFile 只在 Mac 有，原来点了没反应），用默认看图程序打开（12-13） */
+function quickLook(p) {
+  hidePeek();
+  if (WIN) return shell.openPath(p);
+  return pop.previewFile(p);
+}
 ipcMain.handle('tray-preview', async (_e, p) => {
   if (!p) return;
+  if (!existsSync(p) && volumeGone(p)) {
+    // 文件在没接上的外接硬盘上：这一行留着（接上就恢复），别说「已从列表去掉」（12-13 审查）
+    pop.webContents.send('tray-toast', { text: `文件在外接硬盘「${/^\/Volumes\/([^/]+)/.exec(p)?.[1] || ''}」上，硬盘没接上；接上就能看`, err: true });
+    return;
+  }
   if (!existsSync(p)) {
     const owner = lib.groups.flatMap((g) => g.versions).find((v) => v.file === p) || lib.groups.find((g) => g.source === p);
     await refreshFiles();
@@ -1756,8 +1822,89 @@ ipcMain.handle('tray-preview', async (_e, p) => {
     }
     p = now;
   }
-  pop.previewFile(p);
+  quickLook(p);
 });
+
+// ---------- 菜单栏面板的悬停预览卡（12-13）----------
+// 作者：「鼠标放在预览图或者快速查看按钮上，就自动弹出预览，移开就关掉，原本点开也保留」。
+// 系统快速查看开在屏幕正中，会盖住面板左边的缩略图（实测），悬停就用自己的小窗：不抢焦点、鼠标穿过去、浮在面板上一层，
+// 贴在面板左边（左边放不下放右边），第一次悬停才建，之后藏着复用；藏起来时页面清掉画面（不占 CPU）。
+let peekWin = null;
+let peekLoaded = null;
+let peekTok = 0;
+let peekWant = null; // 正在要的那张：{ token, rect }（rect 是那一行在面板里的上沿和高）
+const PEEK_MAX = { w: 450, h: 400 }; // 900 宽的动图显示 450 点：Retina 屏上一个像素对一个像素
+const PEEK_GAP = 8;
+const PEEK_VIDEO = /\.(mp4|m4v|mov|webm)$/i;
+const PEEK_BIG_GIF = 50e6;
+function ensurePeek() {
+  if (peekWin && !peekWin.isDestroyed()) return peekLoaded;
+  peekWin = new BrowserWindow({
+    width: 240, height: 160, show: false, frame: false, resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
+    skipTaskbar: true, focusable: false, alwaysOnTop: true, hasShadow: true,
+    backgroundColor: '#2d2c3a', // 和 theme.css 的 --card 一样（卡片底色）
+    webPreferences: { preload: path.join(here, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  peekWin.setAlwaysOnTop(true, 'pop-up-menu'); // 比面板（floating）高一层
+  peekWin.setIgnoreMouseEvents(true); // 鼠标穿过去：卡片不挡拖拽、不抢悬停
+  peekWin.setContentProtection(true); // 录屏时不被录进去（和录屏的几个浮层一样）
+  peekWin.on('closed', () => { peekWin = null; peekLoaded = null; });
+  peekLoaded = new Promise((resolve) => peekWin.webContents.once('did-finish-load', resolve));
+  peekWin.loadFile(path.join(here, 'renderer', 'peek.html'), PAGE_OPTS);
+  return peekLoaded;
+}
+/** 卡片放面板哪一边、那边最多多宽（按面板所在的那块屏幕） */
+function peekSide() {
+  const pb = pop.getBounds();
+  const area = screen.getDisplayMatching(pb).workArea;
+  const left = pb.x - area.x - PEEK_GAP - 4;
+  const right = area.x + area.width - (pb.x + pb.width) - PEEK_GAP - 4;
+  const side = left >= PEEK_MAX.w + 16 || left >= right ? 'left' : 'right';
+  return { pb, area, side, room: side === 'left' ? left : right };
+}
+ipcMain.on('tray-peek', async (_e, j = {}) => {
+  if (!pop || pop.isDestroyed() || !pop.isVisible() || !j.file || !existsSync(j.file)) return hidePeek(); // 文件不在了：不弹（点快速查看时照旧有提示）
+  const tok = ++peekTok;
+  peekWant = { token: tok, rect: j.rect || null };
+  await ensurePeek();
+  if (tok !== peekTok || !peekWin || peekWin.isDestroyed()) return;
+  const { area, room } = peekSide();
+  const maxW = Math.max(160, Math.min(PEEK_MAX.w, room - 16));
+  const maxH = Math.max(120, Math.min(PEEK_MAX.h, area.height - 8 - 16 - 26));
+  const video = PEEK_VIDEO.test(j.file);
+  let url = pathToFileURL(j.file).href;
+  let caption = String(j.caption || '');
+  // 特别大的动图（原素材最大 200MB）：不整张载进来动，只看第一帧（系统缩略图，快、不占内存）
+  if (!video && statSync(j.file).size > PEEK_BIG_GIF) {
+    const img = await nativeImage.createThumbnailFromPath(j.file, { width: maxW * 2, height: maxH * 2 }).catch(() => null);
+    if (tok !== peekTok || !img || img.isEmpty()) return;
+    url = img.toDataURL();
+    caption = caption ? `${caption} · 太大，只看第一帧` : '太大，只看第一帧';
+  }
+  peekWin.webContents.send('peek-load', { token: tok, url, kind: video ? 'video' : 'image', range: j.range || null, caption, maxW, maxH });
+});
+/** 页面载好画面、量好卡片多大：摆好位置再亮出来（还在要的那张才摆） */
+ipcMain.on('peek-ready', (_e, r = {}) => {
+  if (!peekWant || r.token !== peekWant.token || !pop?.isVisible() || !peekWin || peekWin.isDestroyed()) return;
+  const { pb, area, side } = peekSide();
+  const w = Math.round(r.width);
+  const h = Math.round(r.height);
+  let x = side === 'left' ? pb.x - PEEK_GAP - w : pb.x + pb.width + PEEK_GAP;
+  x = Math.min(Math.max(x, area.x + 4), area.x + area.width - 4 - w);
+  const rect = peekWant.rect;
+  let y = rect ? Math.round(pb.y + rect.y + rect.h / 2 - h / 2) : pb.y; // 跟着那一行上下走（作者 12-13 选的示意图版本 1）
+  y = Math.min(Math.max(y, area.y + 4), area.y + area.height - 4 - h);
+  peekWin.setBounds({ x, y, width: w, height: h });
+  if (!peekWin.isVisible()) peekWin.showInactive();
+});
+function hidePeek() {
+  peekTok++;
+  peekWant = null;
+  if (!peekWin || peekWin.isDestroyed()) return;
+  if (peekWin.isVisible()) peekWin.hide();
+  peekWin.webContents.send('peek-clear');
+}
+ipcMain.on('tray-peek-hide', () => hidePeek());
 ipcMain.handle('tray-edit', (_e, id) => editGroup(id));
 ipcMain.handle('tray-open-main', () => showMain());
 ipcMain.handle('tray-clear', () => {
@@ -1810,7 +1957,7 @@ ipcMain.handle('tray-menu', (_e, { groupId, versionId, selected = [] }) => {
     if (v.state === 'failed') items.push(v.tooLong ? { label: '打开完整界面剪短…', click: () => editGroup(g.id) } : { label: '重试', click: () => retryVersion(v.id) }, { type: 'separator' });
     if (v.file) {
       items.push(
-        { label: '快速查看', click: () => pop.previewFile(v.file) },
+        { label: '快速查看', click: () => quickLook(v.file) },
         { label: '在访达中显示', click: () => shell.showItemInFolder(v.file) },
         { label: '复制文件路径', click: () => clipboard.writeText(v.file) },
       );
@@ -1822,7 +1969,7 @@ ipcMain.handle('tray-menu', (_e, { groupId, versionId, selected = [] }) => {
         submenu: hist.map((h) => ({
           label: fmt(h),
           submenu: [
-            { label: '快速查看', click: () => pop.previewFile(h.file) },
+            { label: '快速查看', click: () => quickLook(h.file) },
             { label: '在访达中显示', click: () => shell.showItemInFolder(h.file) },
             { label: '设为当前（列表里显示它、拖它）', click: () => lib.setCurrent(h.id) },
             ...(isOurResult(h) ? [{ label: '删除（移到废纸篓）', click: () => trashVersion(h) }] : []),
@@ -1844,7 +1991,7 @@ ipcMain.handle('tray-menu', (_e, { groupId, versionId, selected = [] }) => {
   items.push({ type: 'separator' });
   const n = trashableOf([g.id]).length;
   if (n) items.push({ label: `把压缩结果移到废纸篓（${n} 个，原素材不动）`, accelerator: 'Command+Backspace', registerAccelerator: false, click: () => trashGroups([g.id]) });
-  if (g.range && existsSync(g.source) && isOwnRecordingFile(g.source)) items.push({ label: '把这次录屏的整段录像移到废纸篓（还没压的段一起去掉）', click: () => trashRecording(g) });
+  if (g.range && existsSync(g.source) && isRecorderFile(g.source)) items.push({ label: '把这次录屏的整段录像移到废纸篓（还没压的段一起去掉）', click: () => trashRecording(g) });
   items.push({ label: '从列表移除这个素材（文件不动）', accelerator: 'Backspace', registerAccelerator: false, click: () => { const gone = lib.removeGroups([g.id]); stashForUndo(gone, '已从列表移除 1 行（文件都没动）'); } });
   Menu.buildFromTemplate(items).popup({ window: pop });
 });
@@ -1891,11 +2038,13 @@ function setupRecorder() {
   recorder.on('begin', () => {
     oplog?.log('录屏', '开始'); // 10-22 起选完屏幕直接出框，没有「选区域」这一步了
     if (win && win.isVisible()) win.hide();
+    if (pop && !pop.isDestroyed() && pop.isVisible()) pop.hide(); // 12-13 审查：用快捷键连着录第二段时，上次录完弹出的面板一直浮着，会被录进去
   });
   recorder.on('session-done', onRecSessionDone);
   recorder.on('failed', (msg) => {
     oplog?.log('录屏', '没成', { 原因: msg });
-    if (pop?.isVisible()) pop.webContents.send('tray-toast', { text: msg, err: true });
+    if (!pop || pop.isDestroyed()) return; // 退出途中面板已经关了
+    if (pop.isVisible()) pop.webContents.send('tray-toast', { text: msg, err: true });
     else notify('error', { title: '录屏没成', body: msg })?.show();
   });
   recorder.on('set-auto', (on) => {
@@ -1926,7 +2075,7 @@ function onRecState(v) {
     lastRecTitle = title;
     tray?.setTitle(title);
   }
-  pop?.webContents.send('tray-rec-state', { state: v.state });
+  if (pop && !pop.isDestroyed()) pop.webContents.send('tray-rec-state', { state: v.state }); // 退出途中面板已经关了（9.14 就卡在这一句）
 }
 
 function onRecSessionDone(s) {
@@ -2275,6 +2424,8 @@ ipcMain.handle('estimate', async (_e, a) => {
 let liveAc = null;
 let lastLive = null; // { key, file, result }
 ipcMain.handle('live-encode', async (_e, a) => {
+  // 同样参数刚编过、结果还在：直接用（12-13 审查：原来切回一键再回自定义、重选同一段都从头再编一遍）
+  if (a.liveKey && lastLive?.key === a.liveKey && lastLive.summary && existsSync(lastLive.file)) return { ...lastLive.summary, ms: 0 };
   liveAc?.abort();
   const ac = new AbortController();
   liveAc = ac;
@@ -2292,7 +2443,9 @@ ipcMain.handle('live-encode', async (_e, a) => {
       if (lastLive?.file && lastLive.file !== r.output) rm(lastLive.file, { force: true });
       lastLive = { key: a.liveKey, file: r.output, result: r };
       const d = await describe(r.output);
-      return { ok: r.ok, bytes: d.bytes, width: d.width, height: d.height, frames: d.frames, durationSec: d.durationSec, ms, notes: r.manual?.notes || [] };
+      const summary = { ok: r.ok, bytes: d.bytes, width: d.width, height: d.height, frames: d.frames, durationSec: d.durationSec, ms, notes: r.manual?.notes || [] };
+      lastLive.summary = summary;
+      return summary;
     }
     // 画质固定、装不下时引擎不出文件，但量过体积：报出来让用户知道超了多少
     const over = Math.max(0, ...(r.tried || []).map((t) => t.bytes || 0));
@@ -2304,6 +2457,8 @@ ipcMain.handle('live-encode', async (_e, a) => {
     if (liveAc === ac) liveAc = null;
   }
 });
+
+ipcMain.handle('live-cancel', () => { liveAc?.abort(); }); // 切回一键：在跑的实时真编停掉（12-13 审查：原来一直编完，结果还盖掉一键的预估）
 
 /** 主界面导出：前后各记一行操作日志（第二批） */
 async function loggedConvert(e, a) {
@@ -2337,6 +2492,27 @@ ipcMain.handle('convert', async (e, a) => {
   }
 });
 
+/** 上一次导出（同参数再导一次直接拷，12-13）：{ key, file, st, result } */
+let lastExport = null;
+const fileStamp = (f) => {
+  try {
+    const st = statSync(f);
+    return { size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  }
+};
+const fileUnchanged = (f, st) => {
+  const now = st && fileStamp(f);
+  return Boolean(now && now.size === st.size && now.mtimeMs === st.mtimeMs);
+};
+/** 决定导出结果的参数 + 原素材当时的大小和修改时间；原素材读不到就不复用 */
+function exportKey(a) {
+  const src = fileStamp(a.file);
+  if (!src) return null;
+  return JSON.stringify([a.file, src.size, src.mtimeMs, a.preset, a.mode, a.start, a.dur, a.ranges, a.width, a.fps, a.prefer, a.fine, a.fill, a.color, a.manual, a.crop]);
+}
+
 async function convertJob(e, a) {
   // 导出途中关了主界面：窗口没了就不再发进度，导出照常做完、进菜单栏（10-19 晚查出：往关掉的窗口发进度会抛错，这次导出就失败了）
   const onProgress = (p) => {
@@ -2353,12 +2529,30 @@ async function convertJob(e, a) {
     // 体积带回去：导出成功时主界面标题行写「已导出 9.80 MB」（作者：不再弹结果面板）
     return { output: o, groupId: lastRecordedGroup, bytes: o && existsSync(o) ? statSync(o).size : null };
   };
-  if (a.liveKey && lastLive?.key === a.liveKey && existsSync(lastLive.file)) {
+  if (a.liveKey && lastLive?.key === a.liveKey && lastLive.result?.ok && existsSync(lastLive.file)) { // 超标的不直接记进菜单栏（12-13 审查）
     const base = path.join(outDir, `${outBase}${resolvePreset(a.preset).fileSuffix}.gif`);
     const out = safeOutputPath(base);
     await copyFile(lastLive.file, out);
     const { output, groupId, bytes } = await rec(out, '压缩');
     return { ...lastLive.result, output, groupId, bytes, reused: true };
+  }
+  // 导出时停掉还在跑的实时真编、预估：不和导出抢 CPU（12-13 审查：原来同样的参数编两遍并行）
+  liveAc?.abort();
+  estAc?.abort();
+  // 同一个素材、同样的参数刚导过、那份还在、没改过：不从头再压（12-13：12-07 同一段连导两次，各 31 秒），
+  // 也不再多拷一份「(1)」（作者 12-13：「2改成不多拷」），菜单栏里把已有那份标出来；那份已经不在列表里了才重新记一次（文件照旧不拷）
+  const xkey = exportKey(a);
+  if (xkey && lastExport?.key === xkey && fileUnchanged(lastExport.file, lastExport.st)) {
+    const g = lib.groups.find((x) => x.versions.some((v) => v.state === 'done' && v.file === lastExport.file));
+    const v = g?.versions.find((x) => x.state === 'done' && x.file === lastExport.file);
+    if (v) {
+      if (recorder && recorder.state !== 'idle') pushList();
+      else if (!process.env.GIFKIT_SHOT) highlight(v.id);
+      oplog?.log('导出', '同参数刚导过，标出已有那份', { 体积MB: +(lastExport.st.size / 1e6).toFixed(2) });
+      return { ...lastExport.result, output: lastExport.file, groupId: g.id, bytes: lastExport.st.size, reused: 'same' };
+    }
+    const { output, groupId, bytes } = await rec(lastExport.file, '压缩');
+    return { ...lastExport.result, output, groupId, bytes, reused: 'same' };
   }
   const ac = new AbortController();
   running = ac;
@@ -2380,14 +2574,31 @@ async function convertJob(e, a) {
       fill: a.fill, color: a.color, manual: a.manual, crop: a.crop || undefined, overwrite: true, signal: ac.signal,
       onProgress, ignoreByteLimit: true, ignoreDurationLimit: true, // 主界面打开来剪的不受视频 100MB（作者选）、5 分钟（作者「可以改进」）；超过 300 帧的在解码前就跳过
     });
-    if (r.ok) Object.assign(r, await rec(r.output, '压缩'));
+    if (r.ok) {
+      const kept = { file: r.output, st: fileStamp(r.output) };
+      Object.assign(r, await rec(r.output, '压缩'));
+      if (xkey && kept.st) lastExport = { key: xkey, ...kept, result: { ...r, output: undefined, groupId: undefined, bytes: undefined } };
+    }
     return r;
   } finally {
     if (running === ac) running = null;
   }
 }
 
-ipcMain.handle('check-gif', async (_e, a) => checkGif(a.file, resolvePreset(a.preset)));
+// GIF 合规检查按「文件 + 大小 + 修改时间 + 档位」记住（结果和起止无关；12-13 审查：原来每拖一下把手都整张读进来再完整解码一遍）
+const gifChecks = new Map();
+ipcMain.handle('check-gif', async (_e, a) => {
+  const st = fileStamp(a.file);
+  const key = st && `${a.file}|${st.size}|${st.mtimeMs}|${a.preset}`;
+  if (key && gifChecks.has(key)) return gifChecks.get(key);
+  const p = checkGif(a.file, resolvePreset(a.preset));
+  if (key) {
+    gifChecks.set(key, p);
+    p.catch(() => gifChecks.delete(key));
+    if (gifChecks.size > 30) gifChecks.delete(gifChecks.keys().next().value);
+  }
+  return p;
+});
 
 /**
  * 裁剪用的轻量预览（作者：编辑阶段只碰低分辨率预览，导出才处理原片；拖动时不重新编码）。
@@ -2399,7 +2610,7 @@ ipcMain.handle('gif-preview', async (_e, file) => {
   if (!existsSync(out)) {
     // 宽度取偶数：yuv420p 要求宽高都是偶数，奇数宽（比如 499）的 GIF 原来直接失败（10-19 晚查出）。
     // 先写临时名、成功再改名：失败时会留下 0 字节文件，同一次运行里再打开这张图就拿到坏文件、预览黑屏
-    const part = path.join(dir, 'preview.part.mp4');
+    const part = path.join(dir, `preview.${process.hrtime.bigint()}.part.mp4`); // 各写各的：同一张 GIF 连开两次时两条 ffmpeg 不写同一个文件（12-13 审查）
     const r = await run(TOOLS.ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-i', file,
       '-vf', "scale='trunc(min(960,iw)/2)*2':-2:flags=bilinear,format=yuv420p", '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-an', part]);
     if (r.code !== 0 || !existsSync(part) || statSync(part).size === 0) {
@@ -2832,7 +3043,8 @@ app.whenReady().then(async () => {
 // 关掉所有窗口也不退出：菜单栏图标还在（退出用图标右键菜单或小面板里的「退出」）
 app.on('window-all-closed', () => {});
 // 操作日志：主进程没接住的报错（monitor 只旁听，不改原来的处理）；各页面控制台里的报错（第二批）
-process.on('uncaughtExceptionMonitor', (err) => oplog?.log('报错', '主进程没接住', { 信息: err?.message, 位置: String(err?.stack || '').split('\n').slice(1, 3).map((x) => x.trim()).join(' | ') }));
+const appRel = (x) => x.split(pathToFileURL(here).href).join('app').split(here).join('app'); // 栈里的程序路径换成「app/」，日志脱敏时不会把行号一起抹掉（12-13 审查）
+process.on('uncaughtExceptionMonitor', (err) => oplog?.log('报错', '主进程没接住', { 信息: err?.message, 位置: String(err?.stack || '').split('\n').slice(1, 3).map((x) => appRel(x.trim())).join(' | ') }));
 app.on('web-contents-created', (_e, wc) => {
   wc.on('console-message', (e, ...args) => {
     const level = e?.level ?? args[0];
@@ -2863,15 +3075,32 @@ app.on('activate', () => {
 // 退出前（10-20 审查 B1）：正在录屏的先停录、拼好整段、进列表再退（原来只叫小助手退出，这次录的全丢、临时分段也不清）。
 // 只在真有录屏要收尾时才拦下这次退出（拦下会让这一次系统关机、注销被取消，所以平时不拦）。
 let quitting = false;
+let quitReady = false; // 退出前的录屏收尾做完了（或等满了）：再来的 before-quit 放行
 app.on('before-quit', (e) => {
-  if (!recorder || !['starting', 'recording', 'stopping'].includes(recorder.state)) return;
+  // 选屏幕、拖区域、准备好的：趁窗口都还在先收回 idle（12-13 查到以前「准备好时退出退不干净」的根因：原来放行以后窗口先被关掉，
+  // 小助手退出时录屏还不是 idle 就走「没成」，往已经关掉的面板发状态，抛「Object has been destroyed」，退出卡在报错框里）
+  if (recorder && ['picking', 'region', 'armed'].includes(recorder.state)) recorder.cancel();
+  if (!recorder || !['starting', 'recording', 'stopping'].includes(recorder.state) || quitReady) {
+    // 12-13 审查：原来收尾完状态还不是 idle（比如等满 30 秒），这里一直拦着，再也退不出去
+    appQuitting = true; // 真退了：菜单栏面板这时才让关（平时 ⌘W 只收起，见 createPopover）
+    return;
+  }
   e.preventDefault();
   if (quitting) return;
   quitting = true;
-  recorder.finishForQuit().catch((err) => console.error('退出前停录屏出错：', err.message)).finally(() => app.quit());
+  recorder.finishForQuit().catch((err) => console.error('退出前停录屏出错：', err.message)).finally(() => {
+    quitReady = true;
+    app.quit();
+  });
 });
 app.on('will-quit', () => {
   oplog?.log('退出');
+  // 还在跑的导出、预估、实时真编、菜单栏那一个停掉：子进程收到就结束，不在 GGIF 退出后接着占 CPU、留临时文件（12-13 审查）
+  for (const ac of [running, liveAc, estAc, lib.current?.ac]) {
+    try {
+      ac?.abort();
+    } catch {}
+  }
   globalShortcut.unregisterAll();
   recorder?.quit();
   stopHelper();

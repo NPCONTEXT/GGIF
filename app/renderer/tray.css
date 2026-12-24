@@ -54,7 +54,7 @@ body.dragging.hot .dropzone { background: color-mix(in srgb, var(--cyan) 14%, tr
 .row:hover { background: var(--card); }
 /* 选中的行（10-20 多选）：淡蓝底蓝边、缩略图右下一个勾；拉框是半透明蓝框 */
 .row.sel, .row.sel:hover { background: var(--accent-bg); border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
-.row.sel .thw::after { content: ''; position: absolute; right: -4px; bottom: -4px; width: 18px; height: 18px; border-radius: 50%; background: var(--accent); border: 2px solid var(--bg2);
+.row.sel .thw::after { content: ''; position: absolute; right: -4px; bottom: -4px; width: 18px; height: 18px; border-radius: 50%; background: var(--accent); border: 2px solid var(--bg2); pointer-events: none; /* 蓝勾不接鼠标：按在它上面照样是拖缩略图，不变成拉框（12-13 审查） */
   background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'><path d='M5 9.2l2.6 2.6L13 6.4' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/></svg>"); background-size: 100%; }
 .marquee { position: fixed; display: none; border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); border-radius: 6px; pointer-events: none; z-index: 50; }
 .thw { position: relative; flex: none; display: block; }

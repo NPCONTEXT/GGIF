@@ -366,3 +366,66 @@ test('外接硬盘没接（Windows：盘符整个不在）当「暂时不在」�
 test('外接硬盘（Windows）：系统盘在，不算「不在」', { skip: process.platform !== 'win32' && '只在 Windows 上跑（要真的系统盘）' }, () => {
   assert.equal(volumeGone(`${process.env.SystemDrive || 'C:'}\\Users\\a.gif`, 'win32'), false);
 });
+
+test('录屏的段：取消在压的、取消排队的、去掉红块、压到一半存盘，都退回「待压缩」，不整行消失；整个文件那一行照旧去掉（12-13 审查）', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'gifkit-libtest-'));
+  dirs.push(dir);
+  const lib = new Library({
+    runOne: async (g, v, { signal }) => {
+      for (let i = 0; i < 10 && !signal.aborted; i++) await sleep(20);
+      if (signal.aborted) throw new Error('已取消');
+      if (g.name.includes('坏')) throw new Error('编码器出错');
+      const file = path.join(dir, `${g.id}_${v.preset}_${v.id}.gif`);
+      writeFileSync(file, 'GIF89a');
+      Object.assign(v, { file, bytes: 6 });
+    },
+    satisfies: () => false,
+    presetIds: ['upload', 'paste'],
+    file: null,
+  });
+  const seg = (n, label) => lib.addRange('/tmp/不存在的录像.mp4', { n, start: n * 5, end: n * 5 + 4.5 }, { label, session: 's1', rec: true });
+  const a = seg(1, '录屏 第1段');
+  const b = seg(2, '录屏 第2段');
+  const ra = lib.requestGroup(a, 'upload'); // 在压
+  const rb = lib.requestGroup(b, 'upload'); // 排队
+  assert.equal(ra.version.state, 'running');
+  assert.equal(rb.version.state, 'waiting');
+  // 压到一半存盘：两段都按待压缩存下来
+  const snap = lib.snapshot();
+  for (const g of [a, b]) assert.equal(snap.groups.find((x) => x.id === g.id)?.pending?.session, 's1', `${g.name} 压到一半存盘要按待压缩存`);
+  lib.cancel(rb.version.id); // 取消排队的
+  assert.ok(lib.findGroup(b.id), '取消排队的段：这一行还在');
+  assert.equal(lib.findGroup(b.id).pending?.session, 's1', '取消排队的段：退回待压缩');
+  lib.cancel(ra.version.id); // 取消在压的
+  await sleep(300);
+  assert.ok(lib.findGroup(a.id), '取消在压的段：停下以后这一行还在');
+  assert.equal(lib.pendingOf('s1').length, 2, '两段都回到这次录屏的待压缩里');
+  // 没做成的段：去掉红块 → 退回待压缩
+  const c = lib.addRange('/tmp/不存在的录像.mp4', { n: 3, start: 20, end: 24 }, { label: '录屏 第3段（坏）', session: 's1', rec: true });
+  const rc = lib.requestGroup(c, 'upload');
+  await sleep(400);
+  assert.equal(lib.findVersion(rc.version.id).version?.state, 'failed');
+  lib.dropVersion(rc.version.id);
+  assert.equal(lib.findGroup(c.id)?.pending?.session, 's1', '去掉红块：退回待压缩');
+  // 整个文件那一行：取消排队的照旧整行去掉
+  const busy = lib.request('/tmp/占着.gif', 'upload');
+  const w = lib.request('/tmp/整个文件.gif', 'upload');
+  lib.cancel(w.version.id);
+  assert.ok(!lib.findGroup(w.group.id), '整个文件那一行照旧去掉');
+  // 移除段：照旧去掉（用户要移除）
+  lib.removeGroup(a.id);
+  assert.ok(!lib.findGroup(a.id), '移除的段照旧去掉');
+  lib.cancel(busy.version.id);
+  await sleep(300);
+});
+
+test('刚点了取消、还没停下时再要同一档：真的排上，不被吞掉（12-13 审查）', async () => {
+  const lib = makeLib();
+  const a = lib.request('/tmp/E.gif', 'upload');
+  assert.equal(a.version.state, 'running');
+  lib.cancel(a.version.id); // abort 了，但版本状态还是 running
+  const again = lib.request('/tmp/E.gif', 'upload');
+  assert.notEqual(again.version.id, a.version.id, '再要一次应该排一个新的');
+  await sleep(700);
+  assert.deepEqual(names(lib), ['E.gif:1'], '新的那次压完，这一行还在');
+});

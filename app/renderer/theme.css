@@ -98,4 +98,4 @@
    出图脚本 GIF工具/脚本/出图标.mjs，几版对比 GIF工具/界面与打包/重设计/logo/精修方向.png）。大小在各页面自己的样式里定 */
 .logoMark { display: block; flex: none; color: var(--t1); }
 .logoMark .lm-frame { fill: none; stroke: currentColor; stroke-width: 2.4; }
-.logoMark .lm-bar { fill: var(--cyan); }
+.logoMark .lm-bar:not([fill]) { fill: var(--cyan); } /* 12-13 换成「统一 3」：小标的条是青→蓝→紫渐变（写在各页面的 svg 里），和程序图标、公开仓库一样 */

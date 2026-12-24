@@ -155,7 +155,8 @@ export class Library extends EventEmitter {
         return { group: g, version: v, reused: true };
       }
     }
-    const pending = g.versions.find((v) => v.preset === preset && ACTIVE.has(v.state));
+    // 刚点了取消、还没真停下的那个不算（12-13 审查：原来这时再要一次会被吞掉，它停下被去掉后这一行都可能没了）
+    const pending = g.versions.find((v) => v.preset === preset && ACTIVE.has(v.state) && !(this.current?.version === v && this.current.ac.signal.aborted));
     if (pending) return { group: g, version: pending };
     const v = { id: ++this.seq, preset, mode, state: 'waiting', createdAt: Date.now(), skipIfSatisfied };
     g.versions.push(v);
@@ -216,6 +217,7 @@ export class Library extends EventEmitter {
       v.stage = '';
       if (v.state === 'done' && g.pinned) delete g.pinned[v.preset];
       if (v.state === 'cancelled') g.versions = g.versions.filter((x) => x !== v);
+      this.backToPending(g);
       this.dropIfEmpty(g);
       this.current = null;
       this.emit('finished', g, v);
@@ -229,6 +231,21 @@ export class Library extends EventEmitter {
    * 素材没有版本了（取消了排队的、删掉了最后一个版本），或者用户要移除、正在压的那个已经停下：这一行就去掉。
    * 10-19 晚查出：原来会留下只有名字、没有版本块的空行；「从列表移除」对正在压的也不生效。
    */
+  /**
+   * 录屏、主界面切出来的段：一个版本都不剩了（取消了、去掉了红块），退回「待压缩」，别整行去掉（12-13 审查：段的起止只记在这一行里，
+   * 原来要了一档就清掉「待压缩」，一取消整行连同切点一起没了，得回主界面重新切）。整个文件那一行、拼起来的那一行、被切开合并掉的、正在移除的照旧去掉。
+   */
+  segPending(g) {
+    if (!g.range || g.range.off || g.range.join || g.removing || g.pending) return null;
+    return { session: g.range.set || null, durationSec: Math.round((g.range.end - g.range.start) * 100) / 100, bytes: null, createdAt: Date.now() };
+  }
+
+  backToPending(g) {
+    if (g.versions.length) return;
+    const p = this.segPending(g);
+    if (p) g.pending = p;
+  }
+
   dropIfEmpty(g) {
     if ((!g.versions.length && !(g.pending && !g.removing)) || (g.removing && !g.versions.some((v) => ACTIVE.has(v.state)))) {
       this.groups = this.groups.filter((x) => x !== g);
@@ -241,6 +258,7 @@ export class Library extends EventEmitter {
     if (this.current?.version === v) this.current.ac.abort();
     else if (v.state === 'waiting') {
       g.versions = g.versions.filter((x) => x !== v);
+      this.backToPending(g);
       this.dropIfEmpty(g);
       this.changed();
     }
@@ -259,6 +277,7 @@ export class Library extends EventEmitter {
     if (!v) return;
     if (ACTIVE.has(v.state)) return this.cancel(versionId);
     g.versions = g.versions.filter((x) => x !== v);
+    this.backToPending(g);
     this.dropIfEmpty(g);
     this.changed();
   }
@@ -460,12 +479,16 @@ export class Library extends EventEmitter {
     const data = {
       version: 1,
       seq: this.seq,
-      groups: this.groups.map((g) => ({
-        id: g.id, source: g.source, name: g.name, sourceSize: g.sourceSize, sourceMtime: g.sourceMtime, sourceDev: g.sourceDev, sourceIno: g.sourceIno, createdAt: g.createdAt, pinned: g.pinned, edit: g.edit,
-        pending: g.pending || undefined,
-        range: g.range || undefined,
-        versions: g.versions.filter((v) => v.state === 'done' || v.state === 'failed').map((v) => Object.fromEntries((v.state === 'failed' ? keepFailed : keep).filter((k) => v[k] !== undefined).map((k) => [k, v[k]]))),
-      })).filter((g) => g.versions.length || g.pending),
+      groups: this.groups.map((g) => {
+        const versions = g.versions.filter((v) => v.state === 'done' || v.state === 'failed').map((v) => Object.fromEntries((v.state === 'failed' ? keepFailed : keep).filter((k) => v[k] !== undefined).map((k) => [k, v[k]])));
+        return {
+          id: g.id, source: g.source, name: g.name, sourceSize: g.sourceSize, sourceMtime: g.sourceMtime, sourceDev: g.sourceDev, sourceIno: g.sourceIno, createdAt: g.createdAt, pinned: g.pinned, edit: g.edit,
+          // 只剩排队、在压版本的段（压到一半退出、关机）：按待压缩存，重开还在（12-13 审查：原来整行连同切点一起没了）
+          pending: g.pending || (versions.length ? null : this.segPending(g)) || undefined,
+          range: g.range || undefined,
+          versions,
+        };
+      }).filter((g) => g.versions.length || g.pending),
     };
     return data;
   }
@@ -479,7 +502,7 @@ export class Library extends EventEmitter {
       const tmp = `${this.file}.tmp`;
       await writeFile(tmp, JSON.stringify(data));
       if ((this.syncWrote || 0) > mine) return; // 退出前已经同步存了更新的
-      await rename(tmp, this.file);
+      renameSync(tmp, this.file); // 同步改名：查完到改名之间不让出主线程，退出时同步存的那份不会被这次旧的盖掉（12-13 审查）
     } finally {
       this.pendingSaves--;
     }

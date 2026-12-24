@@ -59,6 +59,7 @@ contextBridge.exposeInMainWorld('gifkit', {
   thumbs: (args) => ipcRenderer.invoke('thumbs', args),
   convert: (args) => ipcRenderer.invoke('convert', args),
   liveEncode: (args) => ipcRenderer.invoke('live-encode', args),
+  liveCancel: () => ipcRenderer.invoke('live-cancel'), // 切回一键：停掉在跑的实时真编（12-13）
   cancel: () => ipcRenderer.invoke('cancel'),
   reveal: (p) => ipcRenderer.invoke('reveal', p),
   openFolder: (p) => ipcRenderer.invoke('open-folder', p),
@@ -105,6 +106,8 @@ contextBridge.exposeInMainWorld('tray', {
   drag: (files) => ipcRenderer.send('tray-drag', files),
   dragDone: () => ipcRenderer.send('drag-out-done'), // 往外拖完了（10-23）：菜单栏图标又可以接拖进来的了
   preview: (p) => ipcRenderer.invoke('tray-preview', p),
+  peek: (j) => ipcRenderer.send('tray-peek', j), // 悬停预览卡（12-13）：要放的文件、录屏段的起止、一行小字、那一行在面板里的位置
+  peekHide: () => ipcRenderer.send('tray-peek-hide'),
   reveal: (p) => ipcRenderer.invoke('reveal', p), // 在访达中显示（10-22 行上悬停的小按钮）
   edit: (groupId) => ipcRenderer.invoke('tray-edit', groupId),
   menu: (groupId, versionId, selected) => ipcRenderer.invoke('tray-menu', { groupId, versionId, selected }),
@@ -125,6 +128,13 @@ contextBridge.exposeInMainWorld('tray', {
   onRecState: (fn) => ipcRenderer.on('tray-rec-state', (_e, v) => fn(v)),
   onRecSession: (fn) => ipcRenderer.on('tray-rec-session', (_e, s) => fn(s)),
   onSettingsChanged: (fn) => ipcRenderer.on('settings-changed', (_e, p) => fn(p)), // 快捷键换了：录屏按钮的提示跟着变
+});
+
+// 菜单栏面板的悬停预览卡（12-13）：主进程发来要放的文件，页面载好、量好大小回报
+contextBridge.exposeInMainWorld('peek', {
+  onLoad: (fn) => ipcRenderer.on('peek-load', (_e, j) => fn(j)),
+  onClear: (fn) => ipcRenderer.on('peek-clear', () => fn()),
+  ready: (r) => ipcRenderer.send('peek-ready', r),
 });
 
 // 录屏的区域层、控制条、区域框

@@ -66,7 +66,7 @@ test('更新日志：第一条的版本号和 app/package.json 一致，新的�
   const CL = require('../renderer/changelog.cjs');
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(CL[0].version, pkg.version);
-  assert.equal(pkg.version, '0.6.0'); // 第一批 0.2.1、第二批 0.3.0（作者批「分两批」）；10-23 缩略图能拖 0.3.1、修往外拖时张嘴 0.3.2、录屏压完不弹那两条 0.3.3、正式安装包 0.4.0；11-01 打标开关和负载优化 0.5.0、录制帧率和动图整除降帧 0.5.1；11-06 多选导出 0.5.2；11-08 Windows 版一期 0.6.0
+  assert.equal(pkg.version, '0.6.3'); // 第一批 0.2.1、第二批 0.3.0（作者批「分两批」）；10-23 缩略图能拖 0.3.1、修往外拖时张嘴 0.3.2、录屏压完不弹那两条 0.3.3、正式安装包 0.4.0；11-01 打标开关和负载优化 0.5.0、录制帧率和动图整除降帧 0.5.1；11-06 多选导出 0.5.2；11-08 Windows 版一期 0.6.0；12-13 悬停预览和再审查 0.6.1、同参数不多拷和画质搜索 0.6.2、快路子上限 60 和打分对齐 0.6.3
   for (const v of CL) assert.ok(v.items.length > 0 && v.date, v.version);
   const nums = CL.map((v) => v.version.split('.').map(Number));
   for (let i = 1; i < nums.length; i++) assert.ok(nums[i - 1].join('.') !== nums[i].join('.') && (nums[i - 1][0] > nums[i][0] || nums[i - 1][1] > nums[i][1] || nums[i - 1][2] > nums[i][2]));

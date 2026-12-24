@@ -12,7 +12,9 @@
   <img src="docs/截图/面板-win.jpg" alt="Windows 托盘里的 GGIF 面板" width="300">
 </p>
 
-<sub>左：Mac 菜单栏里的面板；右：Windows 托盘里的面板。每个文件可以同时出 9.9MB 和 4.8MB 两个版本，压好直接从列表拖进公众号正文。</sub>
+<sub>左：Mac 菜单栏里的面板；右：Windows 托盘里的面板。每个文件可以同时出 9.9MB 和 4.8MB 两个版本，压好直接从列表拖进公众号正文；鼠标停在缩略图上就弹出预览。</sub>
+
+**最新版 0.6.3**（2026-12-24）：悬停预览、极速导出更快、录屏和导出的一批修复。每版改了什么见 [更新日志.md](更新日志.md)。
 
 公众号对动图有一串规矩：单张 10MB 以内、最多 300 帧、粘贴进去的还得更小、帧数太少会被平台重新压一遍（见下面「公众号的规矩」）。每张图自己试参数很费时间。GGIF 把这些规矩做成了预设，拖进去就行。
 
@@ -107,7 +109,7 @@ xattr -dr com.apple.quarantine /Applications/GGIF.app
 下面是作者 2026 年 10 月在自己的公众号上实测到的，GGIF 的预设就是照这些定的。平台的规矩会变，发现对不上了欢迎提 issue。
 
 - 单张动图上限 10MB，最多 300 帧，多一帧就传不上去。
-- 60 帧及以下的 GIF，读者看到的是被平台重新压过、缩到 640 宽的版本；61 帧及以上才原样下发。所以 GGIF 默认保证输出不少于 61 帧。
+- 60 帧及以下的 GIF，读者看到的是被平台重新压过、缩到 640 宽的版本；61 帧及以上才原样下发。所以 GGIF 默认补到 61 帧以上；补不了的（比如补完就装不下）会提示。
 - 宽度超过 1080 的，上传时就会被缩小并重新编码。
 - 编辑器里「图片 → 本地上传」15 秒超时；「从图片库选择 → 上传文件」不限时。
 - 粘贴进正文的 GIF 上限是 5MB，所以另有 4.8MB 这一档。
@@ -119,7 +121,6 @@ xattr -dr com.apple.quarantine /Applications/GGIF.app
 - 没有签名，没有自动更新；出了新版要自己再下。
 - Windows 版这一版只有压缩。
 - 素材上限：GIF 200MB、视频 100MB；更大的先用剪辑软件截一段再拖进来。
-- 录屏的框出来（胶囊上显示「准备好了」）以后别直接退出 GGIF，先点胶囊上的「取消」，不然会退不干净。
 - 界面只有中文。
 
 ## 从源码运行
@@ -137,6 +138,8 @@ npm install
 ./node_modules/.bin/electron .
 ```
 
+Mac 上要录屏，先在 `app/` 里跑一次 `node scripts/build-recorder.mjs` 编录屏小助手（要 Xcode 命令行工具）；只压缩不用编。
+
 跑测试：
 
 ```bash
@@ -146,7 +149,7 @@ cd ../app && GIFKIT_NO_PRIVATE_SAMPLES=1 node --test 'test/*.test.js'
 
 作者本机有一批没有公开的测试素材；带上 `GIFKIT_NO_PRIVATE_SAMPLES=1`，要用到这些素材的测试会跳过。
 
-打包：Mac 的打包脚本是 `app/scripts/build-encoders.mjs`（从源码编 ffmpeg 等）和 `app/scripts/pack.mjs`，它们按作者本机的目录结构找工具，照搬要改里面的路径。Windows 的打包在 `.github/workflows/` 里，在 GitHub 的 Windows 机器上跑。
+打包：Mac 的打包脚本是 `app/scripts/build-encoders.mjs`（从源码编 ffmpeg 等）和 `app/scripts/pack.mjs`，它们按作者本机的目录结构找工具，照搬要改里面的路径。**`pack.mjs` 不带参数会直接装到 `/Applications/GGIF.app`、先删掉旧的那份**；只想出安装包，带上 `--dmg --no-install`。Windows 的打包在 `.github/workflows/` 里，在 GitHub 的 Windows 机器上跑。
 
 ## 目录
 
